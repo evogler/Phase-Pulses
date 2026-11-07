@@ -129,6 +129,24 @@
   .setups-row h2 { margin: 0 8px 0 0; }
   #setup-name { width: 200px; }
   #share-url { margin-top: 8px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  #setup-one-wrap { display: inline-flex; gap: 6px; align-items: center; }
+
+  /* The top-level page is a row of tabs, each an iframe running a full copy of the app. */
+  body.shell { padding: 0; max-width: none; height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
+  body.shell > :not(#shell) { display: none !important; }
+  #shell { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .tabbar { display: flex; align-items: flex-end; gap: 4px; padding: 8px 12px 0; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; }
+  .tab {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 6px 6px 12px; white-space: nowrap;
+    border-radius: 8px 8px 0 0; border-bottom-color: transparent; margin-bottom: -1px; color: var(--muted);
+  }
+  .tab.active { background: var(--panel); color: var(--text); border-bottom-color: var(--panel); }
+  .tab .x { padding: 0 5px; line-height: 1.2; border-radius: 4px; color: var(--muted); }
+  .tab .x:hover { color: var(--text); background: var(--line); }
+  .tab-add { padding: 6px 12px; margin-bottom: 4px; }
+  .frames { flex: 1; min-height: 0; position: relative; }
+  .frames iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: none; }
+  .frames iframe.active { display: block; }
   .parts-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
   .parts-head h2 { margin: 0; }
 
@@ -210,6 +228,7 @@
     <h2>Setups</h2>
     <input id="setup-name" type="text" placeholder="Name this setup" maxlength="80">
     <button id="setup-save" type="button">Save</button>
+    <label id="setup-one-wrap" class="small muted" hidden><input id="setup-one" type="checkbox"> This cycle only</label>
     <select id="setup-list"></select>
     <button id="setup-load" type="button">Load</button>
     <button id="setup-del" type="button">Delete</button>
@@ -517,7 +536,6 @@ function readJSON(key) {
 function writeJSON(key, v) {
   try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (e) { return false; }
 }
-const S = sanitize(readJSON(STORE_KEY));
 
 // ---------- Saved setups and share links ----------
 const SETUPS_KEY = 'phase-pulses-setups-v1';
@@ -535,11 +553,220 @@ function decodeConfig(str) {
   const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/'));
   return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, c => c.charCodeAt(0))));
 }
+// A setup holds one cycle ({ config }) or several ({ parts: [config, …] }).
+const entryParts = entry => (Array.isArray(entry.parts) ? entry.parts : [entry.config]);
+
+// ---------- Tabs ----------
+// The top-level page is a shell of tabs; each tab is an iframe (?part=id) running this
+// same file as one cycle. The shell (HOST) owns the clock and audio output, so every
+// cycle plays in time with the others. Opened from a file:// URL, where frames can't
+// talk to each other, the page runs as a single cycle without tabs.
+const PART_ID = new URLSearchParams(location.search).get('part');
+const HOST = (() => {
+  if (PART_ID == null) return null;
+  try { return (window.parent !== window && window.parent.ppHost) || null; } catch (e) { return null; }
+})();
+if (!HOST && window === window.top && location.protocol !== 'file:') { runShell(); return; }
+
+function runShell() {
+  // Each browser tab keeps its own cycles (sessionStorage survives a reload of that tab).
+  // A brand-new browser tab starts from whatever was last edited in any tab.
+  const SESSION_KEY = 'phase-pulses-session-v1';
+  const readTab = () => { try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); } catch (e) { return null; } };
+  const stored = readTab() || readJSON(SESSION_KEY);
+  let configs = stored && Array.isArray(stored.parts) && stored.parts.length
+    ? stored.parts.map(sanitize)
+    : [sanitize(readJSON(STORE_KEY))];
+  let activeIdx = stored ? Math.min(Math.max(0, stored.active | 0), configs.length - 1) : 0;
+  let notice = '';
+
+  // A link with ?s=…&s=… (one per cycle) replaces the open cycles. Whatever was open is
+  // kept as a saved setup, and the parameters are removed so reloading doesn't undo edits.
+  const params = new URLSearchParams(location.search).getAll('s');
+  if (params.length) {
+    try {
+      const incoming = params.map(p => sanitize(decodeConfig(p)));
+      if (JSON.stringify(incoming) !== JSON.stringify(configs)) {
+        const setups = loadSetups();
+        const name = 'Before opening a link (' + new Date().toLocaleString() + ')';
+        setups[name] = configs.length > 1 ? { savedAt: Date.now(), parts: configs } : { savedAt: Date.now(), config: configs[0] };
+        writeJSON(SETUPS_KEY, setups);
+        notice = `Loaded the setup from the link. What you had open was saved as "${name}".`;
+      } else notice = 'Loaded the setup from the link.';
+      configs = incoming;
+      activeIdx = 0;
+    } catch (e) { notice = 'That link could not be read, so your settings were left as they were.'; }
+    try {
+      const url = new URL(location.href);
+      url.searchParams.delete('s');
+      history.replaceState(null, '', url);
+    } catch (e) {}
+  }
+
+  document.body.classList.add('shell');
+  const shell = document.createElement('div');
+  shell.id = 'shell';
+  shell.innerHTML = '<nav class="tabbar"></nav><div class="frames"></div>';
+  document.body.appendChild(shell);
+  const bar = shell.querySelector('.tabbar'), frames = shell.querySelector('.frames');
+
+  let nextId = 1;
+  let parts = [];   // { id, cfg, frame, api } — api is set once the frame has booted
+  let active = null;
+  const clock = { playing: false, t0: 0, pausedAt: 0 };
+  let actx = null, out = null;
+
+  const live = () => parts.filter(p => p.api);
+  const currentConfigs = () => parts.map(p => (p.api ? p.api.config() : p.cfg));
+  let saveTimer = 0;
+  function saveSession() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      const v = { parts: currentConfigs(), active: parts.indexOf(active) };
+      try { sessionStorage.setItem(SESSION_KEY, JSON.stringify(v)); } catch (e) {}
+      writeJSON(SESSION_KEY, v);
+    }, 300);
+  }
+
+  function addPart(cfg, select) {
+    const p = { id: nextId++, cfg, api: null, frame: document.createElement('iframe') };
+    p.frame.allow = 'fullscreen; midi; autoplay';
+    p.frame.src = '?part=' + p.id;
+    frames.appendChild(p.frame);
+    parts.push(p);
+    if (select || !active) active = p;
+    return p;
+  }
+  function removePart(p) {
+    if (p.api) p.api.stop(clock.pausedAt);
+    p.frame.remove();
+    const i = parts.indexOf(p);
+    parts = parts.filter(q => q !== p);
+    if (active === p) active = parts[Math.min(i, parts.length - 1)] || null;
+  }
+  function render() {
+    bar.innerHTML = '';
+    parts.forEach((p, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tab' + (p === active ? ' active' : '');
+      b.textContent = 'Cycle ' + (i + 1);
+      b.onclick = () => { active = p; render(); saveSession(); };
+      if (parts.length > 1) {
+        const x = document.createElement('span');
+        x.className = 'x';
+        x.textContent = '×';
+        x.title = 'Close this cycle';
+        x.onclick = ev => {
+          ev.stopPropagation();
+          if (!confirm(`Close cycle ${i + 1}? Its settings are lost unless they're in a saved setup.`)) return;
+          removePart(p);
+          changedCount();
+        };
+        b.appendChild(x);
+      }
+      bar.appendChild(b);
+    });
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'tab-add';
+    add.textContent = '+';
+    add.title = 'New cycle (a copy of this one)';
+    add.onclick = () => {
+      addPart(sanitize(active.api ? active.api.config() : active.cfg), true);
+      changedCount();
+    };
+    bar.appendChild(add);
+    for (const p of parts) p.frame.classList.toggle('active', p === active);
+  }
+  function changedCount() {
+    render();
+    for (const p of live()) p.api.countChanged();
+    saveSession();
+  }
+
+  function ensureAudio() {
+    if (actx) return;
+    actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    // a safety limiter for when several cycles add up
+    out = actx.createDynamicsCompressor();
+    out.threshold.value = -1; out.knee.value = 0; out.ratio.value = 20;
+    out.attack.value = 0.001; out.release.value = 0.1;
+    out.connect(actx.destination);
+  }
+  function labels() { for (const p of live()) p.api.labels(); }
+  function play() {
+    ensureAudio();
+    actx.resume();
+    clock.t0 = actx.currentTime + 0.05 - clock.pausedAt;
+    clock.playing = true;
+    for (const p of live()) p.api.start(clock.t0);
+    labels();
+  }
+  function pause() {
+    if (!clock.playing) return;
+    clock.pausedAt = Math.max(0, actx.currentTime - clock.t0);
+    clock.playing = false;
+    for (const p of live()) p.api.stop(clock.pausedAt);
+    labels();
+  }
+  function seek(e) {
+    clock.pausedAt = Math.max(0, e);
+    if (clock.playing) play();
+    else for (const p of live()) p.api.stop(clock.pausedAt);
+  }
+
+  window.ppHost = {
+    get playing() { return clock.playing; },
+    count: () => parts.length,
+    isActive: id => !!active && active.id === id,
+    config(id) { const p = parts.find(q => q.id === id); return p ? p.cfg : null; },
+    attach(id, api) {
+      const p = parts.find(q => q.id === id);
+      if (!p) return;
+      p.api = api;
+      if (clock.playing) api.start(clock.t0); else api.stop(clock.pausedAt);
+      if (notice && p === active) { api.notice(notice); notice = ''; }
+    },
+    audio() { ensureAudio(); return { actx, out }; },
+    toggle: () => (clock.playing ? pause() : play()),
+    seek,
+    changed: saveSession,
+    // A cycle reached its end with "stop at the end" on: when they all have, rewind.
+    finished() {
+      if (live().some(p => p.api.isPlaying())) return;
+      clock.playing = false;
+      seek(0);
+      labels();
+    },
+    configs: currentConfigs,
+    load(cfgs, msg) {
+      notice = msg;
+      for (const p of parts.slice()) removePart(p);
+      active = null;
+      cfgs.forEach(c => addPart(sanitize(c), false));
+      changedCount();
+    },
+  };
+
+  configs.forEach(c => addPart(c, false));
+  active = parts[activeIdx] || parts[0];
+  render();
+
+  document.addEventListener('keydown', ev => {
+    if (ev.target.closest('input, select, textarea')) return;
+    if (ev.code === 'Space') { ev.preventDefault(); window.ppHost.toggle(); }
+    if (ev.code === 'Home') { ev.preventDefault(); seek(0); }
+  });
+}
+
+const S = sanitize(HOST ? HOST.config(+PART_ID) : readJSON(STORE_KEY));
 let linkNotice = '';
 // A link with ?s=… replaces the current settings. Whatever was there before is kept as
 // a saved setup, and the parameter is removed so later edits aren't undone on reload.
+// (With tabs, the shell reads the link instead.)
 (() => {
-  const param = new URLSearchParams(location.search).get('s');
+  const param = HOST ? null : new URLSearchParams(location.search).get('s');
   if (!param) return;
   let incoming;
   try { incoming = sanitize(decodeConfig(param)); } catch (e) { linkNotice = 'That link could not be read, so your settings were left as they were.'; return; }
@@ -561,6 +788,7 @@ let linkNotice = '';
 let saveTimer = 0;
 function save() {
   clearTimeout(saveTimer);
+  if (HOST) { HOST.changed(); return; }
   saveTimer = setTimeout(() => { try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch (e) {} }, 300);
 }
 
@@ -1057,16 +1285,19 @@ function computeAlignment() {
 let actx = null, master = null, wet = null, noiseBuf = null, comp = null;
 let session = null;           // { bus, nodes: [{g, pan}] }
 let playing = false, t0 = 0, pausedAt = 0, nextK = [];
+let booted = false;      // set once the page has finished starting up
 let stopCycle = 1;            // with stopAtEnd, playback ends at cycle stopCycle
 let timer = null;
 
 function initAudio() {
   if (actx) return;
-  actx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+  // with tabs, every cycle plays through the shell's context, so they share one clock
+  const shared = HOST && HOST.audio();
+  actx = shared ? shared.actx : new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   comp = actx.createDynamicsCompressor();
   comp.threshold.value = -12; comp.knee.value = 8; comp.ratio.value = 10;
   comp.attack.value = 0.002; comp.release.value = 0.25;
-  comp.connect(actx.destination);
+  comp.connect(shared ? shared.out : actx.destination);
 
   master = actx.createGain();
   master.gain.value = S.volume;
@@ -1238,6 +1469,7 @@ function finish() {
   if (old) setTimeout(() => old.bus.disconnect(), 8000);
   pausedAt = 0;
   setPlayLabels();
+  if (HOST) HOST.finished();
 }
 
 function elapsed() {
@@ -1248,9 +1480,11 @@ function visualElapsed() {
   return actx.currentTime - t0 - (actx.outputLatency || actx.baseLatency || 0);
 }
 
-function startPlayback() {
-  t0 = actx.currentTime + 0.05 - pausedAt;
-  const u = uOf(pausedAt);
+// sharedT0: with tabs, the shell's start time, so a cycle can join mid-play in step
+function startPlayback(sharedT0) {
+  const at = sharedT0 == null ? pausedAt : Math.max(0, actx.currentTime + 0.05 - sharedT0);
+  t0 = sharedT0 ?? actx.currentTime + 0.05 - pausedAt;
+  const u = uOf(at);
   nextK = counts.map(n => Math.ceil(u * n - 1e-9));
   stopCycle = (Math.floor(u / spanCycles + 1e-9) + 1) * spanCycles;
   newSession();
@@ -1263,20 +1497,30 @@ function play() {
   setPlayLabels();
 }
 function setPlayLabels() {
-  for (const id of ['play', 'fs-play']) $(id).textContent = playing ? 'Pause' : 'Play';
+  const on = HOST ? HOST.playing : playing;
+  for (const id of ['play', 'fs-play']) $(id).textContent = on ? 'Pause' : 'Play';
 }
-function pause() {
-  if (!playing) return;
-  midiPanic();
-  pausedAt = Math.max(0, elapsed());
-  playing = false;
-  if (session) { session.bus.gain.setTargetAtTime(0, actx.currentTime, 0.03); const old = session; setTimeout(() => old.bus.disconnect(), 500); session = null; }
+// at: with tabs, the shell's paused position
+function pause(at) {
+  if (playing) {
+    midiPanic();
+    pausedAt = Math.max(0, elapsed());
+    playing = false;
+    if (session) { session.bus.gain.setTargetAtTime(0, actx.currentTime, 0.03); const old = session; setTimeout(() => old.bus.disconnect(), 500); session = null; }
+  }
+  if (at != null) pausedAt = at;
   setPlayLabels();
 }
 function seek(e) {
   pausedAt = Math.max(0, e);
   if (playing) startPlayback();
 }
+// The transport controls: with tabs, they drive every cycle together.
+function togglePlay() {
+  if (HOST) HOST.toggle();
+  else playing ? pause() : play();
+}
+function userSeek(e) { HOST ? HOST.seek(e) : seek(e); }
 
 function audition(i) {
   initAudio();
@@ -1468,7 +1712,11 @@ function rebuildStructure() {
   if (playing && tempoSig() === oldTempo && counts.join() === oldCounts) {
     // timing untouched (e.g. only the rhythm's period changed): keep playing seamlessly
     stopCycle = (Math.floor(Math.max(0, uOf(elapsed())) / spanCycles) + 1) * spanCycles;
-  } else if (playing) { pausedAt = Math.max(0, e); startPlayback(); }
+  } else if (HOST && HOST.count() > 1) {
+    // other cycles share the clock, so stay at the same time rather than the same place
+    if (playing) startPlayback(t0);
+  } else if (HOST && booted) HOST.seek(e);
+  else if (playing) { pausedAt = Math.max(0, e); startPlayback(); }
   else pausedAt = Math.max(0, e);
   save();
 }
@@ -1887,14 +2135,14 @@ for (const evt of ['fullscreenchange', 'webkitfullscreenchange']) {
 }
 $('fs').onclick = toggleFullscreen;
 $('lanes').addEventListener('dblclick', toggleFullscreen);
-$('fs-play').onclick = () => (playing ? pause() : play());
+$('fs-play').onclick = togglePlay;
 
-$('play').onclick = () => (playing ? pause() : play());
-$('reset').onclick = () => seek(0);
+$('play').onclick = togglePlay;
+$('reset').onclick = () => userSeek(0);
 document.addEventListener('keydown', ev => {
   if (ev.target.closest('input, select, textarea')) return;
-  if (ev.code === 'Space') { ev.preventDefault(); playing ? pause() : play(); }
-  if (ev.code === 'Home') { ev.preventDefault(); seek(0); }
+  if (ev.code === 'Space') { ev.preventDefault(); togglePlay(); }
+  if (ev.code === 'Home') { ev.preventDefault(); userSeek(0); }
   if (ev.code === 'KeyF' && !ev.metaKey && !ev.ctrlKey) { ev.preventDefault(); toggleFullscreen(); }
   if (ev.code === 'Escape' && mainViz.classList.contains('fs')) toggleFullscreen();
 });
@@ -2422,6 +2670,8 @@ function updateReadout(e) {
 
 let lastModSync = 0;
 function frame() {
+  // a tab in the background keeps playing but skips drawing
+  if (HOST && !HOST.isActive(+PART_ID)) { requestAnimationFrame(frame); return; }
   const e = visualElapsed();
   drawLanes(e);
   drawOverview(e);
@@ -2438,7 +2688,7 @@ cvs.overview.addEventListener('click', ev => {
   const frac = clamp((ev.clientX - r.left) / r.width, 0, 1);
   const P = procSecs();
   const rep = Math.floor(Math.max(0, elapsed()) / P);
-  seek(rep * P + timeOfU(frac * spanCycles));
+  userSeek(rep * P + timeOfU(frac * spanCycles));
 });
 
 // ---------- Setups UI ----------
@@ -2446,8 +2696,10 @@ function setupMsg(text) { $('setup-msg').textContent = text; }
 function renderSetups(selected) {
   const setups = loadSetups();
   const names = Object.keys(setups).sort((a, b) => (setups[b].savedAt || 0) - (setups[a].savedAt || 0));
+  const esc = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+  const label = n => n + (Array.isArray(setups[n].parts) ? ` (${setups[n].parts.length} cycles)` : '');
   $('setup-list').innerHTML = names.length
-    ? names.map(n => `<option>${n.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</option>`).join('')
+    ? names.map(n => `<option value="${esc(n)}">${esc(label(n))}</option>`).join('')
     : '<option value="">No saved setups</option>';
   if (selected && names.includes(selected)) $('setup-list').value = selected;
   $('setup-load').disabled = $('setup-del').disabled = !names.length;
@@ -2461,24 +2713,31 @@ function applyConfig(cfg) {
   if (actx) applyLiveParams(nowU());
   save();
 }
+// With several tabs open, Save and Copy share link cover all of them unless "This cycle only" is ticked.
+const allCycles = () => !!HOST && HOST.count() > 1 && !$('setup-one').checked;
+function syncSetupOne() { $('setup-one-wrap').hidden = !(HOST && HOST.count() > 1); }
 $('setup-save').onclick = () => {
   const name = $('setup-name').value.trim();
   if (!name) { setupMsg('Give the setup a name first.'); $('setup-name').focus(); return; }
   const setups = loadSetups();
   if (setups[name] && !confirm(`Replace the saved setup "${name}"?`)) return;
-  setups[name] = { savedAt: Date.now(), config: structuredClone(S) };
+  const all = allCycles();
+  setups[name] = all ? { savedAt: Date.now(), parts: HOST.configs() } : { savedAt: Date.now(), config: structuredClone(S) };
   if (!writeJSON(SETUPS_KEY, setups)) { setupMsg('Could not save: this browser is blocking local storage.'); return; }
   renderSetups(name);
-  setupMsg(`Saved "${name}" in this browser.`);
+  setupMsg(`Saved "${name}"${all ? ` (all ${setups[name].parts.length} cycles)` : ''} in this browser.`);
 };
 $('setup-name').addEventListener('keydown', ev => { if (ev.key === 'Enter') $('setup-save').click(); });
 $('setup-list').addEventListener('change', () => { $('setup-name').value = $('setup-list').value; });
 $('setup-load').onclick = () => {
   const name = $('setup-list').value, entry = loadSetups()[name];
   if (!entry) return;
-  applyConfig(sanitize(entry.config));
+  const cfgs = entryParts(entry);
+  // a multi-cycle setup replaces all the tabs; a single one goes into this tab
+  if (cfgs.length > 1 && HOST) { HOST.load(cfgs, `Loaded "${name}" (${cfgs.length} cycles).`); return; }
+  applyConfig(sanitize(cfgs[0]));
   $('setup-name').value = name;
-  setupMsg(`Loaded "${name}".`);
+  setupMsg(cfgs.length > 1 ? `Loaded the first of the ${cfgs.length} cycles in "${name}".` : `Loaded "${name}".`);
 };
 $('setup-del').onclick = () => {
   const name = $('setup-list').value, setups = loadSetups();
@@ -2492,14 +2751,15 @@ $('setup-share').onclick = async () => {
   const url = new URL(location.href);
   url.search = '';
   url.hash = '';
-  url.searchParams.set('s', encodeConfig(S));
+  for (const cfg of allCycles() ? HOST.configs() : [S]) url.searchParams.append('s', encodeConfig(cfg));
   const link = url.toString();
   const box = $('share-url');
   box.hidden = false;
   box.value = link;
   box.select();
-  try { await navigator.clipboard.writeText(link); setupMsg('Link copied. Anyone opening it gets exactly these settings.'); }
-  catch (e) { setupMsg('Copy the link above. Anyone opening it gets exactly these settings.'); }
+  const what = allCycles() ? `all ${HOST.count()} cycles` : 'exactly these settings';
+  try { await navigator.clipboard.writeText(link); setupMsg(`Link copied. Anyone opening it gets ${what}.`); }
+  catch (e) { setupMsg(`Copy the link above. Anyone opening it gets ${what}.`); }
 };
 
 $('cfMaxQ').addEventListener('change', () => {
@@ -2514,8 +2774,21 @@ rebuildStructure();
 sizeLanes();
 new MutationObserver(sizeLanes).observe($('parts-body'), { childList: true });
 renderSetups();
+// saves made in another tab (or another window) show up here too
+window.addEventListener('storage', ev => { if (ev.key === SETUPS_KEY) renderSetups($('setup-list').value); });
+syncSetupOne();
 if (MIDI.enabled) enableMidi(); else renderMidi();
 if (linkNotice) setupMsg(linkNotice);
+booted = true;
+if (HOST) HOST.attach(+PART_ID, {
+  config: () => structuredClone(S),
+  start(sharedT0) { initAudio(); startPlayback(sharedT0); setPlayLabels(); },
+  stop: pause,
+  isPlaying: () => playing,
+  labels: setPlayLabels,
+  countChanged: syncSetupOne,
+  notice: setupMsg,
+});
 requestAnimationFrame(frame);
 })();
 </script>
