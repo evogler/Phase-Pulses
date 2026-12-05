@@ -101,6 +101,7 @@
   th, td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; }
   td select { width: auto; padding: 3px 5px; }
+  .rand-start { display: inline-flex; gap: 6px; align-items: center; }
   .num { text-align: right; }
   .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 50%; vertical-align: -1px; margin-right: 6px; cursor: pointer; }
   .toggle { padding: 2px 8px; font-size: 12px; border-radius: 5px; }
@@ -173,6 +174,8 @@
   <div class="transport">
     <button id="play" class="primary" title="Space">Play</button>
     <button id="reset" title="Home">Reset</button>
+    <button id="randomSpot" title="Jump to a random point in the process (R)">Random spot</button>
+    <label class="rand-start small muted" title="When the page opens, start somewhere random instead of at the beginning. Saved with setups and share links."><input id="randomStart" type="checkbox"> Open at a random spot</label>
   </div>
   <div class="readout mono">
     <div><span class="label">Position</span><span class="val" id="r-pos">0:00 / 10:00</span></div>
@@ -264,6 +267,15 @@
     </div>
     <div class="field" id="f-endCycles"><label for="endCycles">Cycles</label><input id="endCycles" type="number" min="1" step="1"></div>
     <div class="note" id="timing-summary"></div>
+    <div id="f-cycleDelay" hidden style="margin-top:10px">
+      <div class="field"><label for="cycleDelay">Delay vs. other tabs</label>
+        <div class="inline">
+          <input id="cycleDelay" type="number" step="0.01" style="width:84px;flex:none"><span class="small muted">beats</span>
+          <button id="cycleDelayRand" type="button" class="toggle" title="A random delay of up to one beat, like starting this cycle by hand">Random</button>
+        </div>
+      </div>
+      <div class="note" id="cycle-delay-note"></div>
+    </div>
   </section>
 
   <section class="card">
@@ -435,7 +447,7 @@
     <div class="field"><label for="gridMax">Graph detail</label>
       <select id="gridMax"></select>
     </div>
-    <div class="note">Space plays / pauses. Home resets. F toggles full screen. Click a colour dot in the parts table to audition that note.</div>
+    <div class="note">Space plays / pauses. Home resets. F toggles full screen. R jumps to a random spot. Click a colour dot in the parts table to audition that note.</div>
   </section>
 </div>
 
@@ -516,6 +528,7 @@ const DEFAULTS = {
   pitchMode: 'scale', interval: 7, customNotes: 'C3 E3 G3 B3 D4 F#4 A4 C5',
   overrides: {}, mute: {}, solo: {},
   cfMaxQ: 32, cfAll: 0,
+  randomStart: 0, cycleDelay: 0,
 };
 const STORE_KEY = 'phase-pulses-v1';
 // Build a full, valid settings object from anything (storage, a saved setup, a link).
@@ -614,6 +627,7 @@ function runShell() {
   let parts = [];   // { id, cfg, frame, api } — api is set once the frame has booted
   let active = null;
   const clock = { playing: false, t0: 0, pausedAt: 0 };
+  let randomStartDone = false;
   let actx = null, out = null;
 
   const live = () => parts.filter(p => p.api);
@@ -698,6 +712,7 @@ function runShell() {
   function play() {
     ensureAudio();
     actx.resume();
+    randomStartDone = true;
     clock.t0 = actx.currentTime + 0.05 - clock.pausedAt;
     clock.playing = true;
     for (const p of live()) p.api.start(clock.t0);
@@ -711,6 +726,7 @@ function runShell() {
     labels();
   }
   function seek(e) {
+    randomStartDone = true;
     clock.pausedAt = Math.max(0, e);
     if (clock.playing) play();
     else for (const p of live()) p.api.stop(clock.pausedAt);
@@ -732,6 +748,12 @@ function runShell() {
     toggle: () => (clock.playing ? pause() : play()),
     seek,
     changed: saveSession,
+    // A cycle with "Open at a random spot" asks once, as the page opens.
+    randomStart(e) {
+      if (randomStartDone || clock.playing || clock.pausedAt) return;
+      randomStartDone = true;
+      seek(e);
+    },
     // A cycle reached its end with "stop at the end" on: when they all have, rewind.
     finished() {
       if (live().some(p => p.api.isPlaying())) return;
@@ -1287,6 +1309,9 @@ let session = null;           // { bus, nodes: [{g, pan}] }
 let playing = false, t0 = 0, pausedAt = 0, nextK = [];
 let booted = false;      // set once the page has finished starting up
 let stopCycle = 1;            // with stopAtEnd, playback ends at cycle stopCycle
+// With tabs: the shell's clock (its start time while playing, its position while paused).
+// This cycle runs cycleDelaySecs() behind it, so its own position = shell position − delay.
+let hostT0 = null, hostAt = 0;
 let timer = null;
 
 function initAudio() {
@@ -1482,11 +1507,16 @@ function visualElapsed() {
 
 // sharedT0: with tabs, the shell's start time, so a cycle can join mid-play in step
 function startPlayback(sharedT0) {
-  const at = sharedT0 == null ? pausedAt : Math.max(0, actx.currentTime + 0.05 - sharedT0);
-  t0 = sharedT0 ?? actx.currentTime + 0.05 - pausedAt;
+  const D = sharedT0 == null ? 0 : cycleDelaySecs();
+  if (sharedT0 != null) hostT0 = sharedT0;
+  // a delayed cycle can be "before the start" (negative position): it plays the end of the
+  // previous run first, as if it had been looping all along
+  const at = sharedT0 == null ? pausedAt : actx.currentTime + 0.05 - sharedT0 - D;
+  t0 = sharedT0 == null ? actx.currentTime + 0.05 - pausedAt : sharedT0 + D;
   const u = uOf(at);
-  nextK = counts.map(n => Math.ceil(u * n - 1e-9));
-  stopCycle = (Math.floor(u / spanCycles + 1e-9) + 1) * spanCycles;
+  // ...unless it stops at the end, in which case it waits silently for its start
+  nextK = counts.map(n => Math.ceil(u * n - 1e-9)).map(k => (S.stopAtEnd ? Math.max(0, k) : k));
+  stopCycle = Math.max(1, Math.floor(u / spanCycles + 1e-9) + 1) * spanCycles;
   newSession();
   playing = true;
 }
@@ -1508,9 +1538,39 @@ function pause(at) {
     playing = false;
     if (session) { session.bus.gain.setTargetAtTime(0, actx.currentTime, 0.03); const old = session; setTimeout(() => old.bus.disconnect(), 500); session = null; }
   }
-  if (at != null) pausedAt = at;
+  if (at != null) { hostAt = at; pausedAt = at - cycleDelaySecs(); }
   setPlayLabels();
 }
+// ---------- Delay against the other tabs ----------
+// Tabs share one clock, so they normally keep a fixed phase relation. A delay shifts this
+// cycle's whole timeline later (or earlier), in beats of its own base pulse.
+function cycleDelaySecs() {
+  return HOST && HOST.count() > 1 ? (+S.cycleDelay || 0) * 60 / S.bpm : 0;
+}
+// Re-place this cycle against the shell's clock after its delay changed.
+function realignCycle() {
+  if (!HOST) return;
+  if (playing && hostT0 != null) startPlayback(hostT0);
+  else if (!playing) pausedAt = hostAt - cycleDelaySecs();
+}
+function renderCycleDelay() {
+  const multi = !!HOST && HOST.count() > 1;
+  $('f-cycleDelay').hidden = !multi;
+  $('cycleDelay').value = S.cycleDelay;
+  const ms = Math.abs(S.cycleDelay) * 60000 / S.bpm;
+  $('cycle-delay-note').textContent = !S.cycleDelay
+    ? 'In step with the other tabs. Delay this cycle to break its phase connection to them.'
+    : `This cycle plays ${+ms.toFixed(1)} ms ${S.cycleDelay > 0 ? 'later' : 'earlier'} than the shared clock ` +
+      `(${Math.abs(S.cycleDelay)} beat${Math.abs(S.cycleDelay) === 1 ? '' : 's'} at ${S.bpm} BPM${isMod('bpm') ? ', the tempo before any curve' : ''}).`;
+}
+function setCycleDelay(v) {
+  S.cycleDelay = clamp(Math.round(v * 1000) / 1000, -1e5, 1e5) || 0;
+  renderCycleDelay();
+  realignCycle();
+  save();
+}
+$('cycleDelay').addEventListener('change', () => setCycleDelay(NUM($('cycleDelay').value)));
+$('cycleDelayRand').onclick = () => setCycleDelay(Math.round(Math.random() * 100) / 100 || 0.01);
 function seek(e) {
   pausedAt = Math.max(0, e);
   if (playing) startPlayback();
@@ -1520,7 +1580,10 @@ function togglePlay() {
   if (HOST) HOST.toggle();
   else playing ? pause() : play();
 }
-function userSeek(e) { HOST ? HOST.seek(e) : seek(e); }
+// e is this cycle's own position; the shell's clock is ahead of it by the delay
+function userSeek(e) { HOST ? HOST.seek(e + cycleDelaySecs()) : seek(e); }
+// Reset puts the shared clock back to 0 (a delayed cycle then starts slightly behind).
+function resetAll() { HOST ? HOST.seek(0) : seek(0); }
 
 function audition(i) {
   initAudio();
@@ -1714,7 +1777,9 @@ function rebuildStructure() {
     stopCycle = (Math.floor(Math.max(0, uOf(elapsed())) / spanCycles) + 1) * spanCycles;
   } else if (HOST && HOST.count() > 1) {
     // other cycles share the clock, so stay at the same time rather than the same place
-    if (playing) startPlayback(t0);
+    // (the delay is in beats, so a tempo change can move this cycle against the others)
+    if (playing) startPlayback(hostT0);
+    else pausedAt = hostAt - cycleDelaySecs();
   } else if (HOST && booted) HOST.seek(e);
   else if (playing) { pausedAt = Math.max(0, e); startPlayback(); }
   else pausedAt = Math.max(0, e);
@@ -2005,6 +2070,8 @@ function writeControls() {
     $(id).value = S[id];
   }
   if (S.pattern === 'custom') $('parts').value = computeOffsets().length;
+  $('randomStart').checked = !!S.randomStart;
+  renderCycleDelay();
   $('cfMaxQ').value = S.cfMaxQ; $('cfAll').checked = !!S.cfAll; $('cfMaxQ').disabled = !!S.cfAll;
   fillDegrees();
   syncVisibility();
@@ -2138,11 +2205,15 @@ $('lanes').addEventListener('dblclick', toggleFullscreen);
 $('fs-play').onclick = togglePlay;
 
 $('play').onclick = togglePlay;
-$('reset').onclick = () => userSeek(0);
+$('reset').onclick = resetAll;
+const randomSpot = () => userSeek(Math.random() * procSecs());
+$('randomSpot').onclick = randomSpot;
+$('randomStart').addEventListener('change', () => { S.randomStart = $('randomStart').checked ? 1 : 0; save(); });
 document.addEventListener('keydown', ev => {
   if (ev.target.closest('input, select, textarea')) return;
   if (ev.code === 'Space') { ev.preventDefault(); togglePlay(); }
-  if (ev.code === 'Home') { ev.preventDefault(); userSeek(0); }
+  if (ev.code === 'Home') { ev.preventDefault(); resetAll(); }
+  if (ev.code === 'KeyR' && !ev.metaKey && !ev.ctrlKey && !ev.altKey) { ev.preventDefault(); randomSpot(); }
   if (ev.code === 'KeyF' && !ev.metaKey && !ev.ctrlKey) { ev.preventDefault(); toggleFullscreen(); }
   if (ev.code === 'Escape' && mainViz.classList.contains('fs')) toggleFullscreen();
 });
@@ -2705,9 +2776,11 @@ function renderSetups(selected) {
   $('setup-load').disabled = $('setup-del').disabled = !names.length;
 }
 function applyConfig(cfg) {
+  const oldDelay = cycleDelaySecs();
   for (const k of Object.keys(DEFAULTS)) S[k] = structuredClone(cfg[k]);
   writeControls();
   rebuildStructure();
+  if (cycleDelaySecs() !== oldDelay) realignCycle();
   renderRhythm();
   updateMix();
   if (actx) applyLiveParams(nowU());
@@ -2786,9 +2859,15 @@ if (HOST) HOST.attach(+PART_ID, {
   stop: pause,
   isPlaying: () => playing,
   labels: setPlayLabels,
-  countChanged: syncSetupOne,
+  // opening or closing a tab can switch the delay on or off (it only counts with 2+ tabs)
+  countChanged() { syncSetupOne(); renderCycleDelay(); realignCycle(); },
   notice: setupMsg,
 });
+// "Open at a random spot": only when the page first opens (with tabs, the first cycle that asks wins)
+if (S.randomStart) {
+  const e = Math.random() * procSecs();
+  if (HOST) HOST.randomStart(e); else pausedAt = e;
+}
 requestAnimationFrame(frame);
 })();
 </script>
